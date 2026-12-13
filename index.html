@@ -3491,31 +3491,46 @@ if(document.readyState==='complete')setTimeout(init,300);else addEventListener('
 })();
 </script>
 
-<script id="nsu-online-duel-v1">
-/* DUELO ONLINE POR CÓDIGO — conecta ao servidor (Socket.IO) */
+<script id="nsu-online-v2">
+/* ONLINE — duelos por código + conta, amigos, favoritos, caixa de entrada e chat */
 (function(){
 'use strict';
-// Endereço do servidor de duelos (Web Service no Render). Para testes: window.NSU_SERVER_URL antes deste script.
+// Endereço do servidor (Web Service no Render). Para testes: window.NSU_SERVER_URL antes deste script.
 const SERVER_URL=String(window.NSU_SERVER_URL||'https://naruto-shinobi-ultimaite-web-site.onrender.com').replace(/\/+$/,'');
-const NSU={active:false,idx:0,code:''};
-let sock=null,busy=false;
+const ACC_KEY='nsu_account_v1';
+let sock=null,connecting=null;
 
-const box=()=>document.querySelector('.nsu-duel-code-result');
-function el(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
-function render(...nodes){const b=box();if(!b)return null;b.replaceChildren(...nodes);return b;}
-function note(t){return el('p',t);}
+/* ================= utilidades ================= */
+function h(tag,attrs,...kids){
+  const n=document.createElement(tag);
+  if(attrs)for(const k in attrs){
+    const v=attrs[k];
+    if(k==='class')n.className=v;
+    else if(k==='text')n.textContent=v;
+    else if(k.slice(0,2)==='on')n.addEventListener(k.slice(2),v);
+    else if(v!==false&&v!=null)n.setAttribute(k,v===true?'':v);
+  }
+  kids.flat().forEach(c=>{if(c==null||c===false)return;n.append(c.nodeType?c:document.createTextNode(String(c)));});
+  return n;
+}
+const byId=id=>document.getElementById(id);
+function getAcc(){try{return JSON.parse(localStorage.getItem(ACC_KEY)||'null');}catch(_){return null;}}
+function setAcc(a){try{if(a)localStorage.setItem(ACC_KEY,JSON.stringify(a));else localStorage.removeItem(ACC_KEY);}catch(_){}}
+function hhmm(ts){const d=new Date(ts);return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
+async function copyText(t,btn,label){
+  try{await navigator.clipboard.writeText(t);if(btn){const o=btn.textContent;btn.textContent='COPIADO!';setTimeout(()=>btn.textContent=label||o,1500);}}
+  catch(_){if(btn)btn.textContent='SELECIONE E COPIE';}
+}
 
-// ---------- rede ----------
-async function wake(){
-  const msgBox=el('p','Conectando ao servidor… na primeira vez pode levar até 1 minuto (servidor acordando).');
-  render(msgBox);
+/* ================= rede (um único socket para tudo) ================= */
+async function wake(onStatus){
   for(let i=1;i<=15;i++){
     try{
       const ctl=new AbortController();const t=setTimeout(()=>ctl.abort(),15000);
       const r=await fetch(SERVER_URL+'/health',{cache:'no-store',signal:ctl.signal});clearTimeout(t);
       if(r.ok)return;
     }catch(_){}
-    msgBox.textContent='Acordando o servidor… tentativa '+i+' de 15. Aguarde.';
+    if(onStatus)onStatus('Acordando o servidor… tentativa '+i+' de 15. Aguarde.');
     await new Promise(r=>setTimeout(r,2000));
   }
   throw new Error('Não consegui falar com o servidor. Tente de novo em instantes.');
@@ -3529,65 +3544,466 @@ function loadIO(){
     document.head.appendChild(s);
   });
 }
-async function connect(){
+async function ensureSocket(onStatus){
   if(sock&&sock.connected)return sock;
-  await wake();await loadIO();
-  if(sock){sock.removeAllListeners();sock.disconnect();}
-  const s=window.io(SERVER_URL,{transports:['websocket','polling'],reconnection:false,timeout:20000});
-  await new Promise((res,rej)=>{s.once('connect',res);s.once('connect_error',()=>rej(new Error('Falha ao conectar ao servidor.')));});
+  if(connecting)return connecting;
+  connecting=(async()=>{
+    if(onStatus)onStatus('Conectando ao servidor… na primeira vez pode levar até 1 minuto.');
+    await wake(onStatus);await loadIO();
+    if(sock){try{sock.removeAllListeners();sock.disconnect();}catch(_){}sock=null;}
+    const s=window.io(SERVER_URL,{transports:['websocket','polling'],reconnection:true,reconnectionDelay:2000,reconnectionDelayMax:15000,timeout:20000});
+    registerHandlers(s);
+    try{
+      await new Promise((res,rej)=>{s.once('connect',res);s.once('connect_error',()=>rej(new Error('Falha ao conectar ao servidor.')));});
+    }catch(err){try{s.close();}catch(_){}throw err;}
+    sock=s;return s;
+  })();
+  try{return await connecting;}finally{connecting=null;}
+}
+function emitAck(ev,data,s){
+  s=s||sock;
+  return new Promise(res=>{
+    if(!s){res({ok:false,error:'Sem conexão.'});return;}
+    const t=setTimeout(()=>res({ok:false,error:'O servidor não respondeu.'}),15000);
+    const cb=r=>{clearTimeout(t);res(r||{ok:false});};
+    if(data===undefined)s.emit(ev,cb);else s.emit(ev,data,cb);
+  });
+}
+function registerHandlers(s){
+  s.on('connect',()=>autoResume(s));
+  s.on('disconnect',()=>{
+    S.authed=false;
+    if(NSU.active){alert('Conexão com o servidor perdida. O duelo foi encerrado.');exitToMenu();}
+    updateFab();
+  });
+  s.on('social:state',st=>{S.me=st.me;S.friends=st.friends;S.inbox=st.inbox;S.authed=true;onState();});
+  s.on('friend:online',x=>{
+    const msg=x.name+' está online! 🟢';
+    toast(msg,'🟢',()=>openPanel());sysNotify('Naruto Shinobi Ultimate',msg,'online-'+x.id);
+  });
+  s.on('notice',n=>{toast(n.text,n.kind==='request'?'👋':'🔔',()=>{openPanel('inbox');});sysNotify('Naruto Shinobi Ultimate',n.text,'notice');});
+  s.on('chat:msg',onChatMsg);
+  // duelo por código
   s.on('room_ready',()=>{if(!NSU.active)showPick();});
   s.on('start',startDuel);
   s.on('state',applyState);
   s.on('opponent_left',()=>{
     if(NSU.active){alert('O oponente saiu do duelo.');exitToMenu();}
-    else{resetLobby();render(note('O outro jogador saiu da sala.'));}
-  });
-  s.on('disconnect',()=>{
-    if(NSU.active){alert('Conexão com o servidor perdida. O duelo foi encerrado.');exitToMenu();}
-  });
-  sock=s;return s;
-}
-function emitAck(ev,data){
-  return new Promise((res)=>{
-    const t=setTimeout(()=>res({ok:false,error:'O servidor não respondeu.'}),15000);
-    const cb=(r)=>{clearTimeout(t);res(r||{ok:false});};
-    if(data===undefined)sock.emit(ev,cb);else sock.emit(ev,data,cb);
+    else{resetLobby();dRender(dNote('O outro jogador saiu da sala.'));}
   });
 }
-function resetLobby(){NSU.code='';if(sock){try{sock.emit('leave_room');}catch(_){}}}
+async function autoResume(s){
+  const a=getAcc();if(!a)return;
+  const r=await emitAck('auth:resume',{id:a.id,token:a.token},s);
+  if(r.ok){S.authed=true;S.me=r.user;}
+  else if(r.code==='invalid'){
+    setAcc(null);S.authed=false;S.me=null;S.friends=[];S.inbox=[];
+    toast('Sua sessão expirou. Entre na conta de novo.','⚠️',()=>openPanel());
+    if(UI.open)socRender();
+  }
+  updateFab();
+}
 
-// ---------- lobby ----------
+/* ================= estado social ================= */
+const S={me:null,friends:[],inbox:[],authed:false};
+const UI={open:false,view:'friends',authTab:'login',chat:null};
+function totalBadge(){return S.inbox.length+S.friends.reduce((n,f)=>n+(f.unread||0),0);}
+
+/* ---- estilos ---- */
+document.head.appendChild(h('style',{text:`
+#nsuSocFab{position:fixed;left:8px;top:58%;z-index:99990;width:48px;height:48px;touch-action:none;border-radius:50%;border:2px solid #ffffff44;background:linear-gradient(145deg,#ffbf47,#ff8a1f);color:#101827;font-size:24px;cursor:pointer;box-shadow:0 6px 18px #0008;padding:0;display:flex;align-items:center;justify-content:center}
+#nsuSocFab.hide{display:none}
+.nsuS-badge{position:absolute;top:-5px;right:-5px;min-width:20px;height:20px;border-radius:10px;background:#ff5b68;color:#fff;font-size:12px;font-weight:800;display:flex;align-items:center;justify-content:center;padding:0 5px;box-sizing:border-box}
+.nsuS-badge:empty{display:none}
+#nsuSoc{position:fixed;inset:0;z-index:100010;background:#000b;display:none;align-items:center;justify-content:center;padding:8px;box-sizing:border-box}
+#nsuSoc.open{display:flex}
+#nsuSoc .nsuS-panel{width:min(520px,100%);height:min(680px,100%);display:flex;flex-direction:column;background:linear-gradient(145deg,#192641,#10192b);border:1px solid #ffffff2a;border-radius:18px;color:#f4f7ff;overflow:hidden;box-shadow:0 14px 40px #000a;font-family:inherit}
+#nsuSoc .nsuS-head{display:flex;align-items:center;gap:8px;padding:12px 14px;border-bottom:1px solid #ffffff1c}
+#nsuSoc .nsuS-head h3{margin:0;font-size:17px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#nsuSoc .nsuS-body{flex:1;min-height:0;overflow-y:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+#nsuSoc .nsuS-foot{padding:10px 14px;border-top:1px solid #ffffff1c;display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#nsuSoc button{width:auto;padding:8px 12px;font-size:13px;border-radius:10px;border:0;font-weight:800;cursor:pointer;color:#101827;background:#ffbf47}
+#nsuSoc button.sec{background:#2a3a5c;color:#f4f7ff}
+#nsuSoc button.red{background:#ff5b68;color:#fff}
+#nsuSoc button.green{background:#54d68b}
+#nsuSoc button.ico{background:transparent;color:#f4f7ff;font-size:20px;padding:4px 8px}
+#nsuSoc button:disabled{opacity:.5;cursor:default}
+#nsuSoc input{width:100%;box-sizing:border-box;padding:11px;border-radius:10px;border:1px solid #ffffff33;background:#0b1424;color:#fff;font-size:15px}
+#nsuSoc label{font-size:13px;color:#aab6ce}
+#nsuSoc .nsuS-tabs{display:flex;gap:6px}
+#nsuSoc .nsuS-tabs button{flex:1;position:relative;background:#22304f;color:#cfd8ee}
+#nsuSoc .nsuS-tabs button.on{background:#ffbf47;color:#101827}
+#nsuSoc .nsuS-tabs .nsuS-badge{top:-6px;right:-3px}
+#nsuSoc .nsuS-row{display:flex;align-items:center;gap:8px;padding:9px 10px;background:#ffffff0d;border-radius:12px}
+#nsuSoc .nsuS-row .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700}
+#nsuSoc .nsuS-row .st{font-size:12px;color:#aab6ce;font-weight:400}
+#nsuSoc .nsuS-dot{width:10px;height:10px;border-radius:50%;background:#6b7790;flex:none}
+#nsuSoc .nsuS-dot.on{background:#54d68b;box-shadow:0 0 8px #54d68b}
+#nsuSoc .heart{font-size:22px;color:#6b7790;padding:2px 6px}
+#nsuSoc .heart.on{color:#ff5b68}
+#nsuSoc .nsuS-msg{font-size:13px;color:#ffd27a;min-height:18px}
+#nsuSoc .nsuS-id{font-size:13px;color:#aab6ce;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#nsuSoc .nsuS-id b{color:#ffbf47;letter-spacing:1px;font-size:15px}
+#nsuSoc .nsuS-chat{display:flex;flex-direction:column;gap:6px}
+#nsuSoc .bub{max-width:80%;padding:8px 11px;border-radius:14px;font-size:14px;line-height:1.35;word-wrap:break-word;overflow-wrap:anywhere;white-space:pre-wrap}
+#nsuSoc .bub.me{align-self:flex-end;background:#ffbf47;color:#101827;border-bottom-right-radius:4px}
+#nsuSoc .bub.ot{align-self:flex-start;background:#2a3a5c;border-bottom-left-radius:4px}
+#nsuSoc .bub small{display:block;font-size:10px;opacity:.7;margin-top:2px;text-align:right}
+#nsuSoc .nsuS-form{display:flex;gap:8px;width:100%}
+#nsuSoc .nsuS-empty{color:#aab6ce;font-size:14px;text-align:center;padding:18px 6px}
+#nsuToasts{position:fixed;top:calc(56px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:100011;display:flex;flex-direction:column;gap:8px;width:min(420px,94vw);pointer-events:none}
+#nsuToasts.low{top:auto;bottom:calc(14px + env(safe-area-inset-bottom,0px))}
+#nsuToasts .t{pointer-events:auto;background:#10192bf2;border:1px solid #ffbf4788;color:#f4f7ff;padding:11px 14px;border-radius:14px;box-shadow:0 8px 24px #000a;font-size:14px;font-weight:700;display:flex;gap:10px;align-items:center;cursor:pointer}
+`}));
+
+/* ---- avisos na tela e no celular ---- */
+const toasts=h('div',{id:'nsuToasts'});
+function toast(text,icon,onClick){
+  if(!toasts.isConnected)document.body.appendChild(toasts);
+  const t=h('div',{class:'t'},h('span',{text:icon||'🔔'}),h('span',{text}));
+  t.addEventListener('click',()=>{t.remove();if(onClick)onClick();});
+  toasts.appendChild(t);
+  setTimeout(()=>t.remove(),7000);
+  while(toasts.children.length>4)toasts.firstChild.remove();
+}
+async function sysNotify(title,body,tag){
+  try{
+    if(!('Notification' in window)||Notification.permission!=='granted')return;
+    if(!document.hidden)return; // com o jogo na tela, o aviso aparece dentro do jogo
+    try{
+      const reg=navigator.serviceWorker&&await navigator.serviceWorker.getRegistration();
+      if(reg){await reg.showNotification(title,{body,tag,icon:'icon-192.png',badge:'icon-192.png'});return;}
+    }catch(_){}
+    new Notification(title,{body,tag,icon:'icon-192.png'});
+  }catch(_){}
+}
+
+/* ---- botão flutuante + painel ---- */
+const fabBadge=h('span',{class:'nsuS-badge'});
+const fab=h('button',{id:'nsuSocFab',type:'button','aria-label':'Amigos e conta (arraste para mover)'},'👥',fabBadge);
+(function(){
+  const KEY='nsu_fab_pos';let sx=0,sy=0,ox=0,oy=0,drag=false,moved=false;
+  function place(x,y){
+    const w=window.innerWidth-fab.offsetWidth,hh=window.innerHeight-fab.offsetHeight;
+    fab.style.left=Math.max(0,Math.min(w,x))+'px';fab.style.top=Math.max(0,Math.min(hh,y))+'px';
+  }
+  function restore(){
+    try{const p=JSON.parse(localStorage.getItem(KEY)||'null');if(p)place(p.x*window.innerWidth,p.y*window.innerHeight);}catch(_){}
+  }
+  fab.addEventListener('pointerdown',e=>{drag=true;moved=false;sx=e.clientX;sy=e.clientY;const r=fab.getBoundingClientRect();ox=r.left;oy=r.top;try{fab.setPointerCapture(e.pointerId);}catch(_){}});
+  fab.addEventListener('pointermove',e=>{
+    if(!drag)return;const dx=e.clientX-sx,dy=e.clientY-sy;
+    if(!moved&&Math.hypot(dx,dy)<10)return;
+    moved=true;place(ox+dx,oy+dy);
+  });
+  fab.addEventListener('pointerup',()=>{
+    drag=false;
+    if(moved){const r=fab.getBoundingClientRect();try{localStorage.setItem(KEY,JSON.stringify({x:r.left/window.innerWidth,y:r.top/window.innerHeight}));}catch(_){}}
+  });
+  fab.addEventListener('click',()=>{if(moved){moved=false;return;}openPanel();});
+  window.addEventListener('resize',restore);window.addEventListener('orientationchange',()=>setTimeout(restore,300));
+  fab._restore=restore;
+})();
+const panelBody=h('div',{class:'nsuS-body'});
+const panelTitle=h('h3',{text:'Conta e amigos'});
+const panelHeadBtns=h('span',{style:'display:flex;gap:6px;align-items:center'});
+const panelFoot=h('div',{class:'nsuS-foot'});
+const overlay=h('div',{id:'nsuSoc',role:'dialog','aria-modal':'true'},
+  h('div',{class:'nsuS-panel'},
+    h('div',{class:'nsuS-head'},panelTitle,panelHeadBtns,h('button',{class:'ico',type:'button','aria-label':'Fechar',onclick:()=>closePanel()},'✕')),
+    panelBody,panelFoot));
+overlay.addEventListener('click',e=>{if(e.target===overlay)closePanel();});
+function mount(){
+  if(!fab.isConnected)document.body.appendChild(fab);
+  if(!overlay.isConnected)document.body.appendChild(overlay);
+}
+function updateFab(){
+  const n=S.authed?totalBadge():0;
+  fabBadge.textContent=n>0?(n>99?'99+':String(n)):'';
+}
+setInterval(()=>{
+  const f=byId('fight');
+  fab.classList.toggle('hide',!!(f&&f.classList.contains('active')));
+},700);
+
+function openPanel(view){
+  mount();UI.open=true;if(view){UI.view=view;UI.chat=null;}
+  overlay.classList.add('open');toasts.classList.add('low');socRender();
+}
+function closePanel(){UI.open=false;overlay.classList.remove('open');toasts.classList.remove('low');}
+
+function socRender(){
+  if(!UI.open)return;
+  panelBody.replaceChildren();panelFoot.replaceChildren();panelHeadBtns.replaceChildren();
+  if(!getAcc()||!S.me)return renderAuth();
+  if(UI.chat)return renderChat();
+  renderMain();
+}
+
+/* ---- tela de entrar / criar conta ---- */
+function renderAuth(){
+  panelTitle.textContent='Entrar na conta';
+  const reg=UI.authTab==='register';
+  const tabs=h('div',{class:'nsuS-tabs'},
+    h('button',{type:'button',class:reg?'':'on',onclick:()=>{UI.authTab='login';socRender();}},'Entrar'),
+    h('button',{type:'button',class:reg?'on':'',onclick:()=>{UI.authTab='register';socRender();}},'Criar conta'));
+  const name=h('input',{type:'text',maxlength:'16',placeholder:'Nome (3 a 16 letras/números)',autocomplete:'username',autocapitalize:'off'});
+  const pw=h('input',{type:'password',maxlength:'64',placeholder:'Senha (mínimo 4)',autocomplete:reg?'new-password':'current-password'});
+  const pw2=reg?h('input',{type:'password',maxlength:'64',placeholder:'Repita a senha',autocomplete:'new-password'}):null;
+  const msg=h('div',{class:'nsuS-msg'});
+  const go=h('button',{type:'button',class:'green'},reg?'CRIAR CONTA':'ENTRAR');
+  const submit=async()=>{
+    const n=name.value.trim(),p=pw.value;
+    if(!n||!p){msg.textContent='Preencha nome e senha.';return;}
+    if(reg&&p!==pw2.value){msg.textContent='As senhas não são iguais.';return;}
+    go.disabled=true;
+    try{
+      const s=await ensureSocket(m=>msg.textContent=m);
+      msg.textContent='Enviando…';
+      const r=await emitAck(reg?'auth:register':'auth:login',{name:n,password:p},s);
+      if(!r.ok){msg.textContent=r.error||'Erro.';go.disabled=false;return;}
+      setAcc({id:r.user.id,name:r.user.name,token:r.token});
+      S.me=r.user;S.authed=true;UI.view=reg?'add':'friends';UI.chat=null;
+      socRender();updateFab();
+    }catch(err){msg.textContent='⚠️ '+err.message;go.disabled=false;}
+  };
+  go.addEventListener('click',submit);
+  [name,pw,pw2].forEach(i=>i&&i.addEventListener('keydown',e=>{if(e.key==='Enter')submit();}));
+  panelBody.append(...[tabs,
+    h('div',{class:'nsuS-msg',text:reg?'Crie sua conta para ter um ID, adicionar amigos e conversar.':'Entre com o seu nome e senha.'}),
+    name,pw,pw2,msg,go].filter(Boolean));
+}
+
+/* ---- tela principal (amigos / caixa / adicionar) ---- */
+let tabInboxBadge=null,tabFriendsBadge=null,contentBox=null;
+function renderMain(){
+  panelTitle.textContent='👤 '+S.me.name;
+  const idRow=h('div',{class:'nsuS-id'},'Seu ID:',h('b',{text:S.me.id}),
+    h('button',{type:'button',class:'sec',onclick:e=>copyText(S.me.id,e.target,'COPIAR')},'COPIAR'));
+  tabFriendsBadge=h('span',{class:'nsuS-badge'});
+  tabInboxBadge=h('span',{class:'nsuS-badge'});
+  const mk=(v,label,badge)=>h('button',{type:'button',class:UI.view===v?'on':'',onclick:()=>{UI.view=v;socRender();}},label,badge);
+  const tabs=h('div',{class:'nsuS-tabs'},mk('friends','👥 Amigos',tabFriendsBadge),mk('inbox','📥 Caixa',tabInboxBadge),mk('add','➕ Adicionar'));
+  contentBox=h('div',{style:'display:flex;flex-direction:column;gap:8px'});
+  panelBody.append(idRow,tabs,contentBox);
+  renderContent();
+  // rodapé: avisos + sair
+  const notifBtn=h('button',{type:'button',class:'sec'});
+  const setNotifLabel=()=>{
+    if(!('Notification' in window))notifBtn.textContent='🔕 Avisos indisponíveis';
+    else if(Notification.permission==='granted')notifBtn.textContent='🔔 Avisos no celular: ligados';
+    else if(Notification.permission==='denied')notifBtn.textContent='🔕 Avisos bloqueados no navegador';
+    else notifBtn.textContent='🔔 Ativar avisos no celular';
+  };
+  notifBtn.addEventListener('click',async()=>{
+    if(!('Notification' in window))return;
+    if(Notification.permission==='default'){try{await Notification.requestPermission();}catch(_){}}
+    setNotifLabel();
+    if(Notification.permission==='denied')alert('Os avisos estão bloqueados. Libere nas configurações do navegador (cadeado ao lado do endereço) e tente de novo.');
+  });
+  setNotifLabel();
+  const out=h('button',{type:'button',class:'red',onclick:async()=>{
+    if(!confirm('Sair da conta neste aparelho?'))return;
+    const a=getAcc();
+    if(sock&&sock.connected)await emitAck('auth:logout',{token:a&&a.token});
+    setAcc(null);S.me=null;S.friends=[];S.inbox=[];S.authed=false;UI.chat=null;UI.view='friends';
+    updateFab();socRender();
+  }},'SAIR');
+  panelFoot.append(notifBtn,out);
+}
+function updateTabBadges(){
+  if(tabFriendsBadge){const n=S.friends.reduce((a,f)=>a+(f.unread||0),0);tabFriendsBadge.textContent=n?String(n):'';}
+  if(tabInboxBadge)tabInboxBadge.textContent=S.inbox.length?String(S.inbox.length):'';
+}
+function renderContent(){
+  if(!contentBox)return;
+  contentBox.replaceChildren();
+  updateTabBadges();
+  if(UI.view==='friends')friendsList();
+  else if(UI.view==='inbox')inboxList();
+  else addForm();
+}
+function friendsList(){
+  if(!S.friends.length){
+    contentBox.append(h('div',{class:'nsuS-empty',text:'Você ainda não tem amigos. Vá em ➕ Adicionar e digite o ID de um amigo.'}));return;
+  }
+  const list=[...S.friends].sort((a,b)=>(b.fav-a.fav)||(b.online-a.online)||a.name.localeCompare(b.name));
+  list.forEach(f=>{
+    contentBox.append(h('div',{class:'nsuS-row'},
+      h('button',{type:'button',class:'ico heart'+(f.fav?' on':''),title:f.fav?'Tirar dos favoritos':'Favoritar (avisa quando entrar no jogo)','aria-label':'Favorito',
+        onclick:()=>emitAck('friend:fav',{id:f.id,fav:!f.fav})},f.fav?'♥':'♡'),
+      h('span',{class:'nsuS-dot'+(f.online?' on':'')}),
+      h('div',{class:'nm'},f.name,h('div',{class:'st',text:f.online?'online agora':'offline'})),
+      f.unread?h('span',{class:'nsuS-badge',style:'position:static'},String(f.unread)):null,
+      h('button',{type:'button',onclick:()=>openChat(f.id)},'💬'),
+      h('button',{type:'button',class:'ico',title:'Remover amigo','aria-label':'Remover amigo',onclick:async()=>{
+        if(!confirm('Remover '+f.name+' dos amigos? O chat com ele será apagado.'))return;
+        await emitAck('friend:remove',{id:f.id});
+      }},'✖')));
+  });
+}
+function inboxList(){
+  const unread=S.friends.filter(f=>f.unread>0);
+  if(!S.inbox.length&&!unread.length){
+    contentBox.append(h('div',{class:'nsuS-empty',text:'Caixa de entrada vazia. 📭'}));return;
+  }
+  unread.forEach(f=>contentBox.append(h('div',{class:'nsuS-row'},
+    h('span',{text:'💬'}),h('div',{class:'nm',text:f.unread+' mensagem(ns) de '+f.name}),
+    h('button',{type:'button',onclick:()=>openChat(f.id)},'ABRIR'))));
+  [...S.inbox].reverse().forEach(i=>{
+    if(i.type==='friend_request'){
+      contentBox.append(h('div',{class:'nsuS-row'},
+        h('span',{text:'👋'}),h('div',{class:'nm'},i.fromName,h('div',{class:'st',text:'quer ser seu amigo • ID '+i.from})),
+        h('button',{type:'button',class:'green',onclick:()=>emitAck('friend:respond',{from:i.from,accept:true})},'ACEITAR'),
+        h('button',{type:'button',class:'red',onclick:()=>emitAck('friend:respond',{from:i.from,accept:false})},'✖')));
+    }else{
+      contentBox.append(h('div',{class:'nsuS-row'},
+        h('span',{text:'🔔'}),h('div',{class:'nm',style:'white-space:normal'},i.text,h('div',{class:'st',text:hhmm(i.ts)})),
+        h('button',{type:'button',class:'ico',onclick:()=>emitAck('inbox:dismiss',{id:i.id})},'✕')));
+    }
+  });
+  if(S.inbox.some(i=>i.type==='info'))
+    contentBox.append(h('button',{type:'button',class:'sec',onclick:()=>emitAck('inbox:dismiss',{all:true})},'Limpar avisos'));
+}
+function addForm(){
+  const input=h('input',{type:'text',inputmode:'numeric',maxlength:'8',placeholder:'ID do amigo (8 números)',autocomplete:'off'});
+  const msg=h('div',{class:'nsuS-msg'});
+  const go=h('button',{type:'button',class:'green'},'ENVIAR PEDIDO');
+  const submit=async()=>{
+    const id=input.value.trim();
+    if(!/^\d{8}$/.test(id)){msg.textContent='O ID tem 8 números.';return;}
+    go.disabled=true;msg.textContent='Enviando…';
+    const r=await emitAck('friend:request',{id});
+    go.disabled=false;
+    msg.textContent=r.ok?('✅ '+(r.msg||'Pedido enviado!')):('⚠️ '+(r.error||'Erro.'));
+    if(r.ok)input.value='';
+  };
+  go.addEventListener('click',submit);
+  input.addEventListener('keydown',e=>{if(e.key==='Enter')submit();});
+  contentBox.append(h('label',{text:'Digite o ID do seu amigo para enviar um pedido de amizade:'}),input,go,msg,
+    h('div',{class:'nsuS-empty',text:'O seu ID é '+S.me.id+'. Passe para seus amigos poderem te adicionar.'}));
+}
+
+/* ---- chat ---- */
+let chatList=null;
+function openChat(id){UI.chat={id};UI.open||openPanel();socRender();}
+function renderChat(){
+  const f=S.friends.find(x=>x.id===UI.chat.id);
+  if(!f){UI.chat=null;return socRender();}
+  panelTitle.textContent='💬 '+f.name+(f.online?' 🟢':'');
+  panelHeadBtns.append(h('button',{type:'button',class:'sec',onclick:()=>{UI.chat=null;socRender();}},'← VOLTAR'));
+  chatList=h('div',{class:'nsuS-chat'});
+  panelBody.append(chatList);
+  const input=h('input',{type:'text',maxlength:'500',placeholder:'Digite uma mensagem…',autocomplete:'off'});
+  const send=h('button',{type:'button'},'ENVIAR');
+  const doSend=async()=>{
+    const text=input.value.trim();if(!text)return;
+    input.value='';input.focus();
+    const r=await emitAck('chat:send',{to:f.id,text});
+    if(!r.ok){toast(r.error||'Não foi possível enviar.','⚠️');input.value=text;}
+  };
+  send.addEventListener('click',doSend);
+  input.addEventListener('keydown',e=>{if(e.key==='Enter')doSend();});
+  panelFoot.append(h('div',{class:'nsuS-form'},input,send));
+  chatList.append(h('div',{class:'nsuS-empty',text:'Carregando conversa…'}));
+  emitAck('chat:history',{with:f.id}).then(r=>{
+    if(!UI.chat||UI.chat.id!==f.id||!chatList)return;
+    chatList.replaceChildren();
+    if(!r.ok||!r.messages.length)chatList.append(h('div',{class:'nsuS-empty',text:'Nenhuma mensagem ainda. Diga oi! 👋'}));
+    else r.messages.forEach(addBubble);
+    scrollChat();
+  });
+  emitAck('chat:read',{with:f.id});
+  setTimeout(()=>input.focus(),50);
+}
+function addBubble(m){
+  if(!chatList)return;
+  const e=chatList.querySelector('.nsuS-empty');if(e)e.remove();
+  chatList.append(h('div',{class:'bub '+(m.from===S.me.id?'me':'ot')},m.text,h('small',{text:hhmm(m.ts)})));
+}
+function scrollChat(){panelBody.scrollTop=panelBody.scrollHeight;}
+function onChatMsg(m){
+  if(!S.me)return;
+  const mine=m.from===S.me.id,other=mine?m.to:m.from;
+  if(UI.open&&UI.chat&&UI.chat.id===other){
+    addBubble(m);scrollChat();
+    if(!mine)emitAck('chat:read',{with:other});
+    return;
+  }
+  if(mine)return;
+  const f=S.friends.find(x=>x.id===other);const nm=f?f.name:'Amigo';
+  const preview=m.text.length>60?m.text.slice(0,60)+'…':m.text;
+  toast(nm+': '+preview,'💬',()=>openChat(other));
+  sysNotify('💬 '+nm,preview,'chat-'+other);
+}
+function onState(){
+  updateFab();
+  if(!UI.open)return;
+  if(!getAcc()||!S.me)return;
+  if(UI.chat){
+    const f=S.friends.find(x=>x.id===UI.chat.id);
+    if(f)panelTitle.textContent='💬 '+f.name+(f.online?' 🟢':'');
+    return;
+  }
+  if(UI.view==='add'){updateTabBadges();return;}
+  renderContent();
+}
+
+/* ---- inicialização: conecta sozinho se já houver conta salva ---- */
+function boot(){
+  mount();updateFab();if(fab._restore)fab._restore();
+  if(!getAcc())return;
+  const tryConnect=()=>ensureSocket().catch(()=>{});
+  setTimeout(tryConnect,1500);
+  document.addEventListener('visibilitychange',()=>{
+    if(!document.hidden&&getAcc()&&(!sock||!sock.connected))tryConnect();
+  });
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);else boot();
+
+/* =====================================================================
+   DUELO POR CÓDIGO
+   ===================================================================== */
+const NSU={active:false,idx:0,code:''};
+let busy=false;
+const dBox=()=>document.querySelector('.nsu-duel-code-result');
+function dEl(tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n;}
+function dRender(...nodes){const b=dBox();if(!b)return null;b.replaceChildren(...nodes);return b;}
+function dNote(t){return dEl('p',t);}
+function resetLobby(){NSU.code='';if(sock&&sock.connected){try{sock.emit('leave_room');}catch(_){}}}
+
 async function guarded(fn){
   if(busy)return;busy=true;
-  try{await fn();}catch(err){render(note('⚠️ '+(err&&err.message||'Erro de conexão.')));}
+  try{await fn();}catch(err){dRender(dNote('⚠️ '+(err&&err.message||'Erro de conexão.')));}
   finally{busy=false;}
 }
 function createRoom(){return guarded(async()=>{
-  await connect();
-  const r=await emitAck('create_room');
+  const status=dNote('');dRender(status);
+  const s=await ensureSocket(m=>status.textContent=m);
+  const r=await emitAck('create_room',undefined,s);
   if(!r.ok)throw new Error(r.error||'Não foi possível criar a sala.');
   NSU.code=r.code;
-  const strong=el('strong',r.code,'nsu-room-code');
-  const copy=el('button','COPIAR CÓDIGO','secondary');copy.type='button';
-  copy.addEventListener('click',async()=>{try{await navigator.clipboard.writeText(r.code);copy.textContent='COPIADO!';}catch(_){copy.textContent='SELECIONE E COPIE';}});
-  render(el('p','Código da sua sala:'),strong,copy,note('Passe este código para o seu amigo. Quando ele entrar, a escolha de ninja começa. ⏳ Aguardando oponente…'));
+  const strong=dEl('strong',r.code,'nsu-room-code');
+  const copy=dEl('button','COPIAR CÓDIGO','secondary');copy.type='button';
+  copy.addEventListener('click',()=>copyText(r.code,copy,'COPIAR CÓDIGO'));
+  dRender(dEl('p','Código da sua sala:'),strong,copy,dNote('Passe este código para o seu amigo. Quando ele entrar, a escolha de ninja começa. ⏳ Aguardando oponente…'));
 });}
 function joinRoom(){
-  const label=el('label','Digite o código da sala');
+  const label=dEl('label','Digite o código da sala');
   const input=document.createElement('input');input.type='text';input.inputMode='numeric';input.maxLength=6;input.placeholder='Ex.: 123456';input.autocomplete='one-time-code';input.className='nsu-join-input';
-  const ok=el('button','CONFIRMAR CÓDIGO');ok.type='button';ok.className='nsu-join-confirm';
-  const msg=note('');
+  const ok=dEl('button','CONFIRMAR CÓDIGO');ok.type='button';ok.className='nsu-join-confirm';
+  const msg=dNote('');
   ok.addEventListener('click',()=>{
     const code=input.value.trim();
     if(!/^\d{6}$/.test(code)){msg.textContent='Digite um código válido de 6 números.';return;}
     guarded(async()=>{
-      await connect();
-      const r=await emitAck('join_room',{code});
-      if(!r.ok){render(label,input,ok,note('⚠️ '+(r.error||'Não foi possível entrar.')));return;}
+      const s=await ensureSocket(m=>msg.textContent=m);
+      const r=await emitAck('join_room',{code},s);
+      if(!r.ok){dRender(label,input,ok,dNote('⚠️ '+(r.error||'Não foi possível entrar.')));return;}
       NSU.code=code;showPick();
     });
   });
-  render(label,input,ok,msg);
+  dRender(label,input,ok,msg);
 }
 function snap(f){
   const o={};
@@ -3601,28 +4017,27 @@ function snap(f){
 }
 function showPick(){
   const avail=ninjas.filter(n=>unlocked.includes(n.name));
-  const label=el('label','Escolha seu ninja para o duelo:');
+  const label=dEl('label','Escolha seu ninja para o duelo:');
   const sel=document.createElement('select');sel.className='nsu-online-pick';
   avail.forEach(n=>{const o=document.createElement('option');o.value=n.name;o.textContent=n.name;sel.appendChild(o);});
   const cur=ninjas[chosen]&&ninjas[chosen].name;if(cur&&avail.some(n=>n.name===cur))sel.value=cur;
-  const go=el('button','ESTOU PRONTO');go.type='button';go.className='nsu-online-ready';
-  const msg=note('Sala '+NSU.code+' — oponente conectado! ✅');
+  const go=dEl('button','ESTOU PRONTO');go.type='button';go.className='nsu-online-ready';
+  const msg=dNote('Sala '+NSU.code+' — oponente conectado! ✅');
   go.addEventListener('click',()=>guarded(async()=>{
     const base=ninjas.find(n=>n.name===sel.value);if(!base)return;
     sel.disabled=true;go.disabled=true;msg.textContent='Aguardando o oponente ficar pronto…';
     const r=await emitAck('ready',{name:base.name,fighter:snap(fighter(base,true))});
     if(!r.ok){sel.disabled=false;go.disabled=false;msg.textContent='⚠️ '+(r.error||'Erro ao confirmar.');}
   }));
-  render(msg,label,sel,go);
+  dRender(msg,label,sel,go);
 }
 
-// ---------- duelo ----------
 function syncUI(){
   const mine=NSU.idx+1,myTurn=localCurrent===mine;
-  $('duelActions1').style.display=mine===1?'block':'none';
-  $('duelActions2').style.display=mine===2?'block':'none';
-  $(mine===1?'duelActions1':'duelActions2').querySelectorAll('button').forEach(b=>b.disabled=!myTurn);
-  $('duelTurnLabel').textContent=myTurn?'Sua vez — '+localFighters[mine-1].name:'Vez do oponente — '+localFighters[localCurrent-1].name;
+  byId('duelActions1').style.display=mine===1?'block':'none';
+  byId('duelActions2').style.display=mine===2?'block':'none';
+  byId(mine===1?'duelActions1':'duelActions2').querySelectorAll('button').forEach(b=>b.disabled=!myTurn);
+  byId('duelTurnLabel').textContent=myTurn?'Sua vez — '+localFighters[mine-1].name:'Vez do oponente — '+localFighters[localCurrent-1].name;
   setStatus(myTurn?'Sua vez! Escolha uma ação.':'Aguardando a jogada do oponente…');
 }
 function startDuel(msg){
@@ -3636,11 +4051,12 @@ function startDuel(msg){
     NSU.active=true;NSU.idx=msg.idx;
     localMode=true;localFighters=fs;localCurrent=1;turn=1;locked=false;logs=[];
     p=fs[0];e=fs[1];
+    closePanel();
     show('fight');
-    $('actions').style.display='none';$('duelControls').style.display='block';
+    byId('actions').style.display='none';byId('duelControls').style.display='block';
     addLog('Duelo online: '+fs[0].name+' vs '+fs[1].name+'. '+(msg.idx===0?'Você começa!':'O oponente começa.'));
     renderBattle();syncUI();
-    $('back').textContent='ENCERRAR DUELO';
+    byId('back').textContent='ENCERRAR DUELO';
   }catch(err){
     console.error(err);alert('Não foi possível iniciar o duelo online: '+err.message);
     NSU.active=false;resetLobby();
@@ -3649,25 +4065,24 @@ function startDuel(msg){
 function showEnd(w){
   const win=w===NSU.idx,wf=localFighters[w];
   locked=true;localMode=false;
-  $('duelControls').style.display='none';$('actions').style.display='flex';
-  $('endEmoji').textContent=win?'🏆':'💀';
-  $('endTitle').textContent=win?'VITÓRIA!':'DERROTA';
-  $('endText').textContent=win
+  byId('duelControls').style.display='none';byId('actions').style.display='flex';
+  byId('endEmoji').textContent=win?'🏆':'💀';
+  byId('endTitle').textContent=win?'VITÓRIA!':'DERROTA';
+  byId('endText').textContent=win
     ?wf.name+' venceu o duelo online! '+randomVictoryLine(wf.name)+' (Duelos online não dão moedas.)'
     :wf.name+' venceu desta vez. Treine e tente novamente! (Duelos online não dão moedas.)';
-  show('end');$('back').textContent='TROCAR NINJA';
+  show('end');byId('back').textContent='TROCAR NINJA';
 }
-function closeOnline(delay){
+function closeOnline(){
   NSU.active=false;NSU.code='';
-  const s=sock;sock=null;
-  if(s)setTimeout(()=>{try{s.removeAllListeners();s.disconnect();}catch(_){}},delay||0);
+  try{if(sock&&sock.connected)sock.emit('leave_room');}catch(_){}
 }
 function exitToMenu(){
   closeOnline();
   localMode=false;
-  $('duelControls').style.display='none';$('actions').style.display='flex';
+  byId('duelControls').style.display='none';byId('actions').style.display='flex';
   try{renderRoster();}catch(_){}
-  show('select');$('back').textContent='TROCAR NINJA';
+  show('select');byId('back').textContent='TROCAR NINJA';
 }
 function applyState(s){
   if(!NSU.active||!localMode)return;
@@ -3692,18 +4107,19 @@ playerAction=function(a){
   const n=Math.max(1,logs.length-l0);
   const payload={f:localFighters.map(snap),cur:localCurrent,turn,logs:logs.slice(0,n),ended,winner};
   if(sock)sock.emit('action',payload);
-  if(ended){showEnd(winner);closeOnline(1500);}else syncUI();
+  if(ended){showEnd(winner);closeOnline();}else syncUI();
 };
 
-// Cliques: assume os botões "Criar sala" / "Entrar na sala" e o botão de sair
+// Cliques: "Criar sala" / "Entrar na sala", voltar do lobby e botão de sair do duelo
 document.addEventListener('click',function(ev){
   const t=ev.target&&ev.target.closest?ev.target.closest('.nsu-create-room,.nsu-join-room,.nsu-code-back,#back'):null;
   if(!t)return;
   if(t.classList.contains('nsu-create-room')){ev.stopImmediatePropagation();ev.preventDefault();createRoom();}
   else if(t.classList.contains('nsu-join-room')){ev.stopImmediatePropagation();ev.preventDefault();joinRoom();}
-  else if(t.classList.contains('nsu-code-back')){resetLobby();closeOnline();const b=box();if(b)b.replaceChildren();}
-  else if(t.id==='back'&&NSU.active){if(sock)sock.emit('leave_room');closeOnline();}
+  else if(t.classList.contains('nsu-code-back')){resetLobby();const b=dBox();if(b)b.replaceChildren();}
+  else if(t.id==='back'&&NSU.active){closeOnline();}
 },true);
+function exitToMenuSafe(){exitToMenu();}
 })();
 
 </script>
