@@ -20,7 +20,18 @@ app.use((req, res, next) => {
   next();
 });
 app.get('/health', (req, res) => res.json({ ok: true, rooms: rooms.size }));
-app.use(express.static(path.join(__dirname, 'public')));
+// Os arquivos do jogo ficam na raiz do repositório (index.html, ícones, manifest, service-worker).
+// Arquivos do servidor ficam bloqueados para ninguém baixar.
+const BLOQUEADOS = /^\/(server\.js|package(-lock)?\.json|node_modules|\.git|readme\.md)/i;
+app.use((req, res, next) => (BLOQUEADOS.test(req.path) ? res.status(404).end() : next()));
+app.use(express.static(path.join(__dirname, 'public'))); // caso o jogo esteja numa pasta public/
+app.use(express.static(__dirname, { dotfiles: 'ignore' }));
+app.get('/', (req, res) => {
+  // Só chega aqui se o index.html não foi encontrado: mostra o que o servidor enxerga.
+  let lista = [];
+  try { lista = require('fs').readdirSync(__dirname); } catch (_) {}
+  res.status(404).type('text/plain').send('index.html nao encontrado em ' + __dirname + '\nArquivos vistos: ' + lista.join(', '));
+});
 
 /** code -> { code, players:[socketId], fighters:[f0,f1], turn:0|1, started, ended, created } */
 const rooms = new Map();
