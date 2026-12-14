@@ -21,6 +21,8 @@ const io = new Server(server, {
 });
 
 app.set('trust proxy', true);
+// Compressão (opcional): o HTML do jogo é grande. Se o pacote não estiver instalado, segue sem ele.
+try { app.use(require('compression')({ threshold: 1024 })); } catch (_) { console.log('compression não instalado — servindo sem compressão.'); }
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   next();
@@ -31,12 +33,31 @@ app.get('/health', (req, res) => res.json({ ok: true, rooms: rooms.size, users: 
 // Arquivos do servidor ficam bloqueados para ninguém baixar.
 const BLOQUEADOS = /^\/(server\.js|package(-lock)?\.json|node_modules|\.git|readme\.md|data)/i;
 app.use((req, res, next) => (BLOQUEADOS.test(req.path) ? res.status(404).end() : next()));
-app.use(express.static(path.join(__dirname, 'public')));
-app.use(express.static(__dirname, { dotfiles: 'ignore' }));
+const staticOpts = {
+  dotfiles: 'ignore',
+  setHeaders: (res, file) => { if (/\.html?$/i.test(file)) res.setHeader('Cache-Control', 'no-cache'); },
+};
+app.use(express.static(path.join(__dirname, 'public'), staticOpts));
+app.use(express.static(__dirname, staticOpts));
+
+// Página do jogo: usa index.html (na raiz ou em public/); se não houver, usa o primeiro
+// arquivo naruto*.html encontrado (ex.: naruto_shinobi_ultimate_RANQUEADO_CORRIGIDO.html).
+function acharJogo() {
+  for (const dir of [path.join(__dirname, 'public'), __dirname]) {
+    try {
+      const arquivos = fs.readdirSync(dir).filter((f) => /\.html?$/i.test(f));
+      const f = arquivos.includes('index.html') ? 'index.html' : arquivos.find((x) => /^naruto/i.test(x)) || arquivos[0];
+      if (f) return path.join(dir, f);
+    } catch (_) {}
+  }
+  return null;
+}
 app.get('/', (req, res) => {
+  const jogo = acharJogo();
+  if (jogo) return res.set('Cache-Control', 'no-cache').sendFile(jogo);
   let lista = [];
   try { lista = fs.readdirSync(__dirname); } catch (_) {}
-  res.status(404).type('text/plain').send('index.html nao encontrado em ' + __dirname + '\nArquivos vistos: ' + lista.join(', '));
+  res.status(404).type('text/plain').send('HTML do jogo nao encontrado em ' + __dirname + '\nArquivos vistos: ' + lista.join(', '));
 });
 
 /* ======================================================================
@@ -149,6 +170,45 @@ function pushState(id) {
   if (u) io.to('u:' + id).emit('social:state', snapshot(u));
 }
 const pairKey = (a, b) => (a < b ? a + ':' + b : b + ':' + a);
+const ID_RE = /^[\p{L}\p{N}_]{3,16}$/u;
+function findUser(raw) {
+  const id = String(raw || '').trim();
+  if (db.users[id]) return db.users[id];
+  const low = id.toLowerCase();
+  return Object.values(db.users).find((x) => x.id.toLowerCase() === low) || null;
+}
+// Troca o ID de uma conta e atualiza tudo que apontava para o ID antigo.
+function changeId(u, newId) {
+  const old = u.id;
+  const sids = [...(io.sockets.adapter.rooms.get('u:' + old) || [])];
+  delete db.users[old];
+  u.id = newId;
+  db.users[newId] = u;
+  db.names[u.name.toLowerCase()] = newId;
+  for (const x of Object.values(db.users)) {
+    x.friends = x.friends.map((i) => (i === old ? newId : i));
+    x.favs = x.favs.map((i) => (i === old ? newId : i));
+    x.inbox.forEach((i) => { if (i.from === old) i.from = newId; });
+    if (x.unread[old] !== undefined) { x.unread[newId] = x.unread[old]; delete x.unread[old]; }
+  }
+  for (const k of Object.keys(db.chats)) {
+    const parts = k.split(':');
+    if (!parts.includes(old)) continue;
+    const msgs = db.chats[k];
+    delete db.chats[k];
+    const a = parts[0] === old ? newId : parts[0];
+    const b = parts[1] === old ? newId : parts[1];
+    msgs.forEach((m) => { if (m.from === old) m.from = newId; if (m.to === old) m.to = newId; });
+    db.chats[pairKey(a, b)] = msgs;
+  }
+  for (const sid of sids) {
+    const so = io.sockets.sockets.get(sid);
+    if (!so) continue;
+    so.leave('u:' + old);
+    so.join('u:' + newId);
+    so.data.uid = newId;
+  }
+}
 const lastOnlineNotice = new Map();
 
 function attach(socket, u) {
@@ -268,8 +328,8 @@ io.on('connection', (socket) => {
   /* ---------- amigos ---------- */
   authed('friend:request', (u, d, ack) => {
     if (!hit('freq:' + u.id, 30, 3600000)) return ack({ ok: false, error: 'Muitos pedidos. Tente mais tarde.' });
-    const t = db.users[String(d.id || '').trim()];
-    if (!t) return ack({ ok: false, error: 'ID não encontrado. Confira os números.' });
+    const t = findUser(d.id);
+    if (!t) return ack({ ok: false, error: 'ID não encontrado. Confira se digitou certo.' });
     if (t.id === u.id) return ack({ ok: false, error: 'Esse é o seu próprio ID!' });
     if (u.friends.includes(t.id)) return ack({ ok: false, error: 'Vocês já são amigos.' });
     if (u.inbox.some((i) => i.type === 'friend_request' && i.from === t.id)) {
@@ -324,6 +384,40 @@ io.on('connection', (socket) => {
   authed('inbox:dismiss', (u, d, ack) => {
     u.inbox = u.inbox.filter((i) => !(i.type === 'info' && (d.all === true || i.id === d.id)));
     save(); pushState(u.id); ack({ ok: true });
+  });
+
+  /* ---------- perfil: trocar nome e ID ---------- */
+  const sessionOk = (u, token) => typeof token === 'string' && u.sessions.includes(sha(token));
+  authed('account:rename', (u, d, ack) => {
+    if (!sessionOk(u, d.token)) return ack({ ok: false, error: 'Sessão inválida. Entre de novo.' });
+    if (!hit('rename:' + u.id, 10, 3600000)) return ack({ ok: false, error: 'Muitas mudanças. Tente mais tarde.' });
+    const name = String(d.name || '').trim();
+    if (!NAME_RE.test(name)) return ack({ ok: false, error: 'Nome: 3 a 16 letras, números ou _ (sem espaços).' });
+    const key = name.toLowerCase();
+    if (db.names[key] && db.names[key] !== u.id) return ack({ ok: false, error: 'Esse nome já está em uso.' });
+    delete db.names[u.name.toLowerCase()];
+    u.name = name;
+    db.names[key] = u.id;
+    // atualiza o nome nos pedidos de amizade que este jogador já enviou
+    Object.values(db.users).forEach((x) => x.inbox.forEach((i) => { if (i.from === u.id) i.fromName = name; }));
+    save();
+    pushState(u.id); u.friends.forEach(pushState);
+    ack({ ok: true, user: { id: u.id, name: u.name } });
+  });
+
+  authed('account:set_id', (u, d, ack) => {
+    if (!sessionOk(u, d.token)) return ack({ ok: false, error: 'Sessão inválida. Entre de novo.' });
+    if (!hit('setid:' + u.id, 10, 3600000)) return ack({ ok: false, error: 'Muitas mudanças. Tente mais tarde.' });
+    const id = String(d.id || '').trim();
+    if (!ID_RE.test(id)) return ack({ ok: false, error: 'ID: 3 a 16 letras, números ou _ (sem espaços).' });
+    if (id === u.id) return ack({ ok: true, user: { id: u.id, name: u.name } });
+    const low = id.toLowerCase();
+    if (Object.values(db.users).some((x) => x !== u && x.id.toLowerCase() === low)) return ack({ ok: false, error: 'Esse ID já está em uso. Escolha outro.' });
+    const friends = [...u.friends];
+    changeId(u, id);
+    save();
+    pushState(u.id); friends.forEach(pushState);
+    ack({ ok: true, user: { id: u.id, name: u.name } });
   });
 
   /* ---------- chat ---------- */
@@ -387,7 +481,10 @@ io.on('connection', (socket) => {
   socket.on('ready', (data, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
     const room = rooms.get(socket.data.room);
-    if (!room || room.players.length < 2 || room.started) return reply({ ok: false, error: 'Sala indisponível.' });
+    if (!room || room.players.length < 2) return reply({ ok: false, error: 'Sala indisponível.' });
+    if (room.ended) { // revanche: a mesma sala recomeça
+      room.ended = false; room.started = false; room.fighters = [null, null]; room.turn = 0;
+    } else if (room.started) return reply({ ok: false, error: 'Sala indisponível.' });
     const idx = room.players.indexOf(socket.id);
     if (idx < 0) return reply({ ok: false });
     const f = clean(data && data.fighter);
@@ -423,8 +520,7 @@ io.on('connection', (socket) => {
       logs, ended, winner,
     };
     if (ended) {
-      room.ended = true;
-      setTimeout(() => rooms.delete(room.code), 60000);
+      room.ended = true; // a sala continua aberta para a revanche
     } else {
       room.turn = cur - 1;
     }
@@ -474,7 +570,7 @@ function leave(socket, notify = true) {
     if (!other) continue;
     other.data.room = null;
     other.leave(code);
-    if (notify && !room.ended) other.emit('opponent_left');
+    if (notify) other.emit('opponent_left');
   }
 }
 setInterval(() => {

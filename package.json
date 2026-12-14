@@ -1,7 +1,7 @@
 {
   "name": "naruto-shinobi-ultimate-server",
-  "version": "1.0.0",
-  "description": "Servidor de duelos por código do Naruto Shinobi Ultimate",
+  "version": "1.1.0",
+  "description": "Servidor do Naruto Shinobi Ultimate: duelos por código, contas, amigos, favoritos, caixa de entrada e chat. Também hospeda o HTML do jogo.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
@@ -10,8 +10,9 @@
     "node": ">=18"
   },
   "dependencies": {
+    "compression": "^1.7.4",
     "express": "^4.19.2",
-    "socket.io": "^4.7.5",
-    "pg": "^8.11.3"
+    "pg": "^8.11.3",
+    "socket.io": "^4.7.5"
   }
 }
