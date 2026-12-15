@@ -69,7 +69,7 @@ app.get('/', (req, res) => {
    ====================================================================== */
 const DATA_FILE = process.env.DATA_FILE || path.join(os.tmpdir(), 'naruto-shinobi-data.json');
 let pool = null;
-let db = { users: {}, names: {}, chats: {} };
+let db = { users: {}, names: {}, chats: {}, clubs: {} };
 
 async function loadDb() {
   if (process.env.DATABASE_URL) {
@@ -101,6 +101,7 @@ async function loadDb() {
   db.users = db.users || {};
   db.names = db.names || {};
   db.chats = db.chats || {};
+  db.clubs = db.clubs || {};
   console.log('Dados carregados: ' + Object.keys(db.users).length + ' contas (' + (pool ? 'postgres' : DATA_FILE) + ')');
 }
 let saveTimer = null;
@@ -191,6 +192,10 @@ function changeId(u, newId) {
     x.inbox.forEach((i) => { if (i.from === old) i.from = newId; });
     if (x.unread[old] !== undefined) { x.unread[newId] = x.unread[old]; delete x.unread[old]; }
   }
+  for (const c of Object.values(db.clubs)) {
+    c.members = c.members.map((i) => (i === old ? newId : i));
+    if (c.owner === old) c.owner = newId;
+  }
   for (const k of Object.keys(db.chats)) {
     const parts = k.split(':');
     if (!parts.includes(old)) continue;
@@ -245,6 +250,112 @@ function befriend(a, b) {
   a.inbox = a.inbox.filter((i) => !(i.type === 'friend_request' && i.from === b.id));
   b.inbox = b.inbox.filter((i) => !(i.type === 'friend_request' && i.from === a.id));
 }
+
+
+/* ======================================================================
+   RANQUEADO ONLINE, CLUBES E DUELO ENTRE AMIGOS
+   ====================================================================== */
+const RK_MAX = 200000;
+const rkClamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const rkInt = (v, lo, hi) => { v = Math.floor(Number(v)); return Number.isFinite(v) ? rkClamp(v, lo, hi) : null; };
+function rk(u) {
+  if (!u.ranked || typeof u.ranked !== 'object') u.ranked = { points: 0, wins: 0, losses: 0, synced: false };
+  return u.ranked;
+}
+// Pontos da partida ranqueada entre jogadores (calculados só no servidor).
+function rkDelta(winPts, losePts) {
+  return {
+    gain: rkClamp(Math.round(25 + (losePts - winPts) / 50), 10, 50),
+    loss: rkClamp(Math.round(15 - (winPts - losePts) / 80), 5, 30),
+  };
+}
+let rkTopCache = { t: 0, list: [] };
+function rkSorted() {
+  if (Date.now() - rkTopCache.t < 8000) return rkTopCache.list;
+  const list = Object.values(db.users)
+    .filter((x) => x.ranked && x.ranked.synced)
+    .sort((a, b) => (b.ranked.points - a.ranked.points) || (b.ranked.wins - a.ranked.wins) || a.name.localeCompare(b.name));
+  rkTopCache = { t: Date.now(), list };
+  return list;
+}
+const rkQueue = new Map(); // socket.id -> { sid, uid, name, points, fighter, since }
+
+function rkMatchLoop() {
+  const now = Date.now();
+  const arr = [...rkQueue.values()].sort((a, b) => a.since - b.since);
+  for (const a of arr) {
+    if (!rkQueue.has(a.sid)) continue;
+    let best = null;
+    for (const b of arr) {
+      if (b === a || !rkQueue.has(b.sid) || b.uid === a.uid) continue;
+      const wait = Math.max(now - a.since, now - b.since);
+      const tol = 250 + Math.floor(wait / 4000) * 200;
+      const diff = Math.abs(a.points - b.points);
+      if (diff <= tol && (!best || diff < best.diff)) best = { b, diff };
+    }
+    if (best) rkStart(a, best.b);
+  }
+}
+setInterval(rkMatchLoop, 2000);
+
+function rkStart(a, b) {
+  rkQueue.delete(a.sid); rkQueue.delete(b.sid);
+  const sa = io.sockets.sockets.get(a.sid), sb = io.sockets.sockets.get(b.sid);
+  if (!sa || !sb) { if (sa) rkQueue.set(a.sid, a); if (sb) rkQueue.set(b.sid, b); return; }
+  const code = makeCode();
+  if (!code) { rkQueue.set(a.sid, a); rkQueue.set(b.sid, b); return; }
+  const room = {
+    code, players: [a.sid, b.sid], fighters: [a.fighter, b.fighter], turn: 0, started: true, ended: false,
+    created: Date.now(), ranked: true, settled: false, actions: 0, users: [a.uid, b.uid],
+  };
+  rooms.set(code, room);
+  for (const so of [sa, sb]) { leave(so, false); so.data.room = code; so.join(code); }
+  sa.emit('ranked:matched', { opponent: { name: b.name, points: b.points } });
+  sb.emit('ranked:matched', { opponent: { name: a.name, points: a.points } });
+  sa.emit('start', { fighters: room.fighters, idx: 0 });
+  sb.emit('start', { fighters: room.fighters, idx: 1 });
+}
+
+// Fecha uma partida ranqueada: só o servidor mexe nos pontos.
+function rkSettle(room, winnerIdx, why) {
+  if (!room.ranked || room.settled) return;
+  room.settled = true;
+  const uw = db.users[room.users[winnerIdx]], ul = db.users[room.users[1 - winnerIdx]];
+  if (!uw || !ul) return;
+  const rw = rk(uw), rl = rk(ul);
+  const d = rkDelta(rw.points, rl.points);
+  rw.points = Math.min(RK_MAX, rw.points + d.gain); rw.wins++; rw.synced = true;
+  rl.points = Math.max(0, rl.points - d.loss); rl.losses++; rl.synced = true;
+  rkTopCache.t = 0;
+  save();
+  const sw = io.sockets.sockets.get(room.players[winnerIdx]);
+  const sl = io.sockets.sockets.get(room.players[1 - winnerIdx]);
+  if (sw) sw.emit('ranked:result', { win: true, delta: d.gain, points: rw.points, opponent: ul.name, why: why || '' });
+  if (sl) sl.emit('ranked:result', { win: false, delta: -d.loss, points: rl.points, opponent: uw.name, why: why || '' });
+}
+
+function clubInfo(c) {
+  return {
+    id: c.id, name: c.name, owner: c.owner,
+    members: c.members.filter((id) => db.users[id]).map((id) => ({
+      id, name: db.users[id].name, online: isOnline(id), points: (db.users[id].ranked && db.users[id].ranked.points) || 0,
+    })),
+  };
+}
+function clubOf(u) {
+  const c = u.club && db.clubs[u.club];
+  if (!c) { u.club = null; return null; }
+  return c;
+}
+function clubDrop(u) {
+  const c = clubOf(u);
+  u.club = null;
+  if (!c) return;
+  c.members = c.members.filter((id) => id !== u.id);
+  if (!c.members.length) delete db.clubs[c.id];
+  else if (c.owner === u.id) c.owner = c.members[0];
+}
+const CLUB_NAME_RE = /^[\p{L}\p{N}_ .-]{3,18}$/u;
 
 io.on('connection', (socket) => {
   socket.data.room = null;
@@ -449,6 +560,105 @@ io.on('connection', (socket) => {
     ack({ ok: true });
   });
 
+
+  /* ---------- ranqueado online ---------- */
+  authed('ranked:report', (u, d, ack) => {
+    if (!hit('rkrep:' + u.id, 60, 600000)) return ack({ ok: false, error: 'Muitas atualizações.' });
+    const p = rkInt(d.points, 0, RK_MAX), w = rkInt(d.wins, 0, 1000000), l = rkInt(d.losses, 0, 1000000);
+    if (p === null || w === null || l === null) return ack({ ok: false, error: 'Dados inválidos.' });
+    const r = rk(u);
+    r.points = p; r.wins = w; r.losses = l; r.synced = true;
+    rkTopCache.t = 0;
+    save();
+    ack({ ok: true });
+  });
+
+  socket.on('ranked:top', (d, ack) => {
+    ack = safe(typeof d === 'function' ? d : ack);
+    const list = rkSorted();
+    const me = db.users[socket.data.uid];
+    let mine = null;
+    if (me && me.ranked && me.ranked.synced) {
+      const i = list.indexOf(me);
+      mine = { rank: i + 1, points: me.ranked.points, wins: me.ranked.wins, losses: me.ranked.losses };
+    }
+    ack({
+      ok: true, total: list.length, me: mine,
+      list: list.slice(0, 50).map((x, i) => ({ rank: i + 1, name: x.name, points: x.ranked.points, wins: x.ranked.wins, losses: x.ranked.losses, me: !!me && x.id === me.id })),
+    });
+  });
+
+  authed('ranked:queue', (u, d, ack) => {
+    if (!hit('rkq:' + u.id, 40, 600000)) return ack({ ok: false, error: 'Muitas buscas. Espere um pouco.' });
+    const f = clean(d.fighter);
+    if (typeof f.name !== 'string' || !(f.hp > 0) || !(f.maxHp > 0)) return ack({ ok: false, error: 'Ninja inválido.' });
+    leave(socket, false);
+    const r = rk(u);
+    const pts = rkInt(d.points, 0, RK_MAX);
+    if (!r.synced && pts !== null) { r.points = pts; r.synced = true; save(); }
+    rkQueue.set(socket.id, { sid: socket.id, uid: u.id, name: u.name, points: r.points, fighter: f, since: Date.now() });
+    ack({ ok: true, waiting: rkQueue.size });
+    rkMatchLoop();
+  });
+  socket.on('ranked:cancel', (d, ack) => { rkQueue.delete(socket.id); safe(typeof d === 'function' ? d : ack)({ ok: true }); });
+
+  /* ---------- duelo 1x1 com amigo ---------- */
+  authed('duel:invite', (u, d, ack) => {
+    if (!hit('dinv:' + u.id, 20, 600000)) return ack({ ok: false, error: 'Muitos convites. Tente mais tarde.' });
+    const t = db.users[String(d.to || '')];
+    if (!t || !u.friends.includes(t.id)) return ack({ ok: false, error: 'Esse jogador não é seu amigo.' });
+    if (!isOnline(t.id)) return ack({ ok: false, error: t.name + ' está offline.' });
+    rkQueue.delete(socket.id);
+    leave(socket, false);
+    const code = makeCode();
+    if (!code) return ack({ ok: false, error: 'Servidor cheio. Tente de novo.' });
+    rooms.set(code, { code, players: [socket.id], fighters: [null, null], turn: 0, started: false, ended: false, created: Date.now(), invite: { from: u.id, to: t.id } });
+    socket.data.room = code;
+    socket.join(code);
+    io.to('u:' + t.id).emit('duel:invited', { code, from: { id: u.id, name: u.name } });
+    ack({ ok: true, code, name: t.name });
+  });
+  authed('duel:decline', (u, d, ack) => {
+    const room = rooms.get(String((d && d.code) || ''));
+    if (room && room.invite && room.invite.to === u.id && room.players.length === 1) {
+      const so = io.sockets.sockets.get(room.players[0]);
+      rooms.delete(room.code);
+      if (so) { so.data.room = null; so.leave(room.code); so.emit('duel:declined', { name: u.name }); }
+    }
+    ack({ ok: true });
+  });
+
+  /* ---------- clubes ---------- */
+  authed('club:info', (u, d, ack) => {
+    const c = clubOf(u);
+    ack({ ok: true, club: c ? clubInfo(c) : null });
+  });
+  authed('club:create', (u, d, ack) => {
+    if (clubOf(u)) return ack({ ok: false, error: 'Você já está em um clube. Saia dele primeiro.' });
+    if (!hit('club:' + u.id, 6, 3600000)) return ack({ ok: false, error: 'Muitas tentativas. Tente mais tarde.' });
+    const name = String(d.name || '').trim().replace(/\s+/g, ' ');
+    if (!CLUB_NAME_RE.test(name)) return ack({ ok: false, error: 'Nome do clube: 3 a 18 letras ou números.' });
+    if (Object.values(db.clubs).some((c) => c.name.toLowerCase() === name.toLowerCase())) return ack({ ok: false, error: 'Já existe um clube com esse nome.' });
+    let id = null;
+    for (let i = 0; i < 200 && !id; i++) { const x = String(Math.floor(10000 + Math.random() * 90000)); if (!db.clubs[x]) id = x; }
+    if (!id) return ack({ ok: false, error: 'Servidor cheio. Tente de novo.' });
+    const c = { id, name, owner: u.id, members: [u.id], created: Date.now() };
+    db.clubs[id] = c; u.club = id; save();
+    ack({ ok: true, club: clubInfo(c) });
+  });
+  authed('club:join', (u, d, ack) => {
+    if (clubOf(u)) return ack({ ok: false, error: 'Você já está em um clube. Saia dele primeiro.' });
+    if (!hit('clubj:' + u.id, 20, 3600000)) return ack({ ok: false, error: 'Muitas tentativas. Tente mais tarde.' });
+    const key = String(d.id || '').trim();
+    const c = db.clubs[key] || Object.values(db.clubs).find((x) => x.name.toLowerCase() === key.toLowerCase());
+    if (!c) return ack({ ok: false, error: 'Clube não encontrado. Confira o ID ou o nome.' });
+    if (c.members.length >= 30) return ack({ ok: false, error: 'Esse clube está cheio (30 membros).' });
+    c.members.push(u.id); u.club = c.id; save();
+    c.members.forEach((id) => { if (id !== u.id) io.to('u:' + id).emit('notice', { kind: 'info', text: u.name + ' entrou no clube ' + c.name + '!' }); });
+    ack({ ok: true, club: clubInfo(c) });
+  });
+  authed('club:leave', (u, d, ack) => { clubDrop(u); save(); ack({ ok: true }); });
+
   /* ---------- duelo por código ---------- */
   socket.on('create_room', (ack) => {
     if (typeof ack !== 'function') return;
@@ -513,8 +723,14 @@ io.on('connection', (socket) => {
       winner = data.winner;
     }
     const logs = Array.isArray(data.logs) ? data.logs.slice(0, 12).map((s) => String(s).slice(0, 300)) : [];
+    const fcl = data.f.map(clean);
+    if (room.ranked) {
+      // Partida ranqueada: o fim só vale se o placar for coerente (vencedor vivo, perdedor sem vida) e depois de algumas jogadas.
+      if (ended && (room.actions < 3 || !(fcl[winner].hp > 0) || !(fcl[1 - winner].hp <= 0))) return;
+      room.actions++;
+    }
     const payload = {
-      f: data.f.map(clean),
+      f: fcl,
       cur: ended ? (data.cur === 2 ? 2 : 1) : cur,
       turn: Number.isFinite(data.turn) ? data.turn : 1,
       logs, ended, winner,
@@ -525,10 +741,16 @@ io.on('connection', (socket) => {
       room.turn = cur - 1;
     }
     socket.to(room.code).emit('state', payload);
+    if (ended && room.ranked) {
+      rkSettle(room, winner, '');
+      // partida ranqueada não tem revanche: a sala fecha
+      rooms.delete(room.code);
+      for (const sid of room.players) { const so = io.sockets.sockets.get(sid); if (so) { so.data.room = null; so.leave(room.code); } }
+    }
   });
 
   socket.on('leave_room', () => leave(socket, true));
-  socket.on('disconnect', () => { leave(socket, true); detach(socket); });
+  socket.on('disconnect', () => { rkQueue.delete(socket.id); leave(socket, true); detach(socket); });
 });
 
 /* ======================================================================
@@ -563,6 +785,10 @@ function leave(socket, notify = true) {
   socket.leave(code);
   const room = rooms.get(code);
   if (!room) return;
+  if (room.ranked && room.started && !room.ended && !room.settled) {
+    const li = room.players.indexOf(socket.id);
+    if (li >= 0) rkSettle(room, 1 - li, 'desistência');
+  }
   rooms.delete(code);
   for (const sid of room.players) {
     if (sid === socket.id) continue;
