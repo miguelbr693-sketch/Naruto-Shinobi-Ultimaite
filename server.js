@@ -29,7 +29,10 @@ for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { flush(); proces
 const app = express();
 app.use(compression());
 app.get('/health', (_req, res) => res.set('Access-Control-Allow-Origin', '*').json({ ok: true }));
-app.use(express.static(path.join(__dirname, 'public')));
+// aceita o index.html em public/ ou solto ao lado do server.js
+const GAME = [path.join(__dirname, 'public', 'index.html'), path.join(__dirname, 'index.html')].find(f => fs.existsSync(f));
+if (!GAME) console.error('ERRO: index.html não encontrado. Envie o index.html para o repositório.');
+app.get(['/', '/index.html'], (_req, res) => GAME ? res.sendFile(GAME) : res.status(404).send('index.html não encontrado no repositório.'));
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: '*' }, maxHttpBufferSize: 100000 });
 
